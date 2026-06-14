@@ -27,6 +27,8 @@ from torchvision import models as torchvision_models
 import utils
 import vision_transformer as vits
 
+from PIL import ImageFile
+ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 def eval_linear(args):
     utils.init_distributed_mode(args)
@@ -279,3 +281,4 @@ if __name__ == '__main__':
     parser.add_argument('--evaluate', dest='evaluate', action='store_true', help='evaluate model on validation set')
     args = parser.parse_args()
     eval_linear(args)
+    

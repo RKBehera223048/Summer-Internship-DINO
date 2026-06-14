@@ -18,10 +18,13 @@ import datetime
 import time
 import math
 import json
+import glob
+import shutil
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFile
+ImageFile.LOAD_TRUNCATED_IMAGES = True
 import torch
 import torch.nn as nn
 import torch.distributed as dist
@@ -33,6 +36,30 @@ from torchvision import models as torchvision_models
 import utils
 import vision_transformer as vits
 from vision_transformer import DINOHead
+
+
+def compute_gflops(model, input_size=(3, 224, 224), device='cuda'):
+    """Compute GFLOPs for a single forward pass of the backbone."""
+    model.eval()
+    dummy_input = torch.randn(1, *input_size).to(device)
+    try:
+        from fvcore.nn import FlopCountAnalysis
+        flops = FlopCountAnalysis(model, dummy_input)
+        gflops = flops.total() / 1e9
+    except ImportError:
+        # Fallback: estimate from parameter count and multiply-accumulate ops
+        # This is a rough estimate for ConvNets
+        try:
+            from thop import profile
+            macs, _ = profile(model, inputs=(dummy_input,), verbose=False)
+            gflops = macs / 1e9
+        except ImportError:
+            # Last resort: count parameters as a rough proxy
+            total_params = sum(p.numel() for p in model.parameters())
+            gflops = total_params * 2 / 1e9  # rough estimate
+            print("[WARNING] Neither fvcore nor thop installed. GFLOPs is a rough estimate from param count.")
+    model.train()
+    return gflops
 
 torchvision_archs = sorted(name for name in torchvision_models.__dict__
     if name.islower() and not name.startswith("__")
@@ -252,9 +279,20 @@ def train_dino(args):
     print(f"Loss, optimizer and schedulers ready.")
 
     # ============ optionally resume training ... ============
+    # If checkpoint.pth doesn't exist, look for the latest numbered checkpoint
+    # (e.g., checkpoint0080.pth) and use it for resuming.
+    ckp_path = os.path.join(args.output_dir, "checkpoint.pth")
+    if not os.path.isfile(ckp_path):
+        numbered_ckpts = sorted(glob.glob(os.path.join(args.output_dir, "checkpoint[0-9]*.pth")))
+        if numbered_ckpts:
+            latest_numbered = numbered_ckpts[-1]
+            print(f"[Resume] checkpoint.pth not found, but found numbered checkpoint: {latest_numbered}")
+            print(f"[Resume] Copying {latest_numbered} -> {ckp_path}")
+            shutil.copy2(latest_numbered, ckp_path)
+
     to_restore = {"epoch": 0}
     utils.restart_from_checkpoint(
-        os.path.join(args.output_dir, "checkpoint.pth"),
+        ckp_path,
         run_variables=to_restore,
         student=student,
         teacher=teacher,
@@ -264,8 +302,25 @@ def train_dino(args):
     )
     start_epoch = to_restore["epoch"]
 
+    # ============ compute GFLOPs ... ============
+    if args.arch in torchvision_models.__dict__.keys():
+        # For torchvision models, compute on a clean copy
+        gflops_model = torchvision_models.__dict__[args.arch]().cuda()
+        gflops = compute_gflops(gflops_model, input_size=(3, 224, 224))
+        del gflops_model
+    elif args.arch in vits.__dict__.keys():
+        gflops_model = vits.__dict__[args.arch](patch_size=args.patch_size).cuda()
+        gflops = compute_gflops(gflops_model, input_size=(3, 224, 224))
+        del gflops_model
+    else:
+        gflops = -1.0  # unknown
+    torch.cuda.empty_cache()
+    print(f"Model GFLOPs (single forward, 224x224): {gflops:.4f}")
+
     start_time = time.time()
     print("Starting DINO training !")
+    start_loss = None
+    end_loss = None
     for epoch in range(start_epoch, args.epochs):
         data_loader.sampler.set_epoch(epoch)
 
@@ -273,6 +328,12 @@ def train_dino(args):
         train_stats = train_one_epoch(student, teacher, teacher_without_ddp, dino_loss,
             data_loader, optimizer, lr_schedule, wd_schedule, momentum_schedule,
             epoch, fp16_scaler, args)
+
+        # Track start and end loss
+        epoch_loss = train_stats['loss']
+        if start_loss is None:
+            start_loss = epoch_loss
+        end_loss = epoch_loss
 
         # ============ writing logs ... ============
         save_dict = {
@@ -296,6 +357,36 @@ def train_dino(args):
     total_time = time.time() - start_time
     total_time_str = str(datetime.timedelta(seconds=int(total_time)))
     print('Training time {}'.format(total_time_str))
+
+    # ============ save metrics summary ... ============
+    if utils.is_main_process():
+        metrics_summary = {
+            'arch': args.arch,
+            'epochs': args.epochs,
+            'batch_size_per_gpu': args.batch_size_per_gpu,
+            'start_loss': start_loss,
+            'end_loss': end_loss,
+            'gflops': gflops,
+            'total_time_seconds': total_time,
+            'total_time_str': total_time_str,
+            'optimizer': args.optimizer,
+            'learning_rate': args.lr,
+        }
+        metrics_path = os.path.join(args.output_dir, 'metrics_summary.json')
+        with open(metrics_path, 'w') as f:
+            json.dump(metrics_summary, f, indent=2)
+        print(f"\n{'='*60}")
+        print(f"TRAINING METRICS SUMMARY")
+        print(f"{'='*60}")
+        print(f"  Architecture:    {args.arch}")
+        print(f"  Batch Size/GPU:  {args.batch_size_per_gpu}")
+        print(f"  Epochs:          {args.epochs}")
+        print(f"  Start Loss:      {start_loss:.6f}")
+        print(f"  End Loss:        {end_loss:.6f}")
+        print(f"  GFLOPs:          {gflops:.4f}")
+        print(f"  Total Time:      {total_time_str}")
+        print(f"  Saved to:        {metrics_path}")
+        print(f"{'='*60}\n")
 
 
 def train_one_epoch(student, teacher, teacher_without_ddp, dino_loss, data_loader,

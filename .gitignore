@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+dino_env/
+output_resnet18_cifar_10/
+output_resnet18_imagenet_300/
+runs/
+*.pth
+*.log
+tree.txt

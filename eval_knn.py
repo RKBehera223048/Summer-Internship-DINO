@@ -62,7 +62,7 @@ def extract_feature_pipeline(args):
     elif "xcit" in args.arch:
         model = torch.hub.load('facebookresearch/xcit:main', args.arch, num_classes=0)
     elif args.arch in torchvision_models.__dict__.keys():
-        model = torchvision_models.__dict__[args.arch](num_classes=0)
+        model = torchvision_models.__dict__[args.arch]()
         model.fc = nn.Identity()
     else:
         print(f"Architecture {args.arch} non supported")
@@ -211,6 +211,8 @@ if __name__ == '__main__':
         distributed training; see https://pytorch.org/docs/stable/distributed.html""")
     parser.add_argument("--local_rank", default=0, type=int, help="Please ignore and do not set this argument.")
     parser.add_argument('--data_path', default='/path/to/imagenet/', type=str)
+    parser.add_argument('--num_classes', default=None, type=int,
+        help='Number of classes in the dataset. Auto-detected from labels if not specified.')
     args = parser.parse_args()
 
     utils.init_distributed_mode(args)
@@ -219,10 +221,10 @@ if __name__ == '__main__':
     cudnn.benchmark = True
 
     if args.load_features:
-        train_features = torch.load(os.path.join(args.load_features, "trainfeat.pth"))
-        test_features = torch.load(os.path.join(args.load_features, "testfeat.pth"))
-        train_labels = torch.load(os.path.join(args.load_features, "trainlabels.pth"))
-        test_labels = torch.load(os.path.join(args.load_features, "testlabels.pth"))
+        train_features = torch.load(os.path.join(args.load_features, "trainfeat.pth"), weights_only=False)
+        test_features = torch.load(os.path.join(args.load_features, "testfeat.pth"), weights_only=False)
+        train_labels = torch.load(os.path.join(args.load_features, "trainlabels.pth"), weights_only=False)
+        test_labels = torch.load(os.path.join(args.load_features, "testlabels.pth"), weights_only=False)
     else:
         # need to extract features !
         train_features, test_features, train_labels, test_labels = extract_feature_pipeline(args)
@@ -234,9 +236,13 @@ if __name__ == '__main__':
             train_labels = train_labels.cuda()
             test_labels = test_labels.cuda()
 
+        # Auto-detect number of classes from labels if not specified
+        num_classes = args.num_classes if args.num_classes else int(train_labels.max() + 1)
+        print(f"Number of classes: {num_classes}")
+
         print("Features are ready!\nStart the k-NN classification.")
         for k in args.nb_knn:
             top1, top5 = knn_classifier(train_features, train_labels,
-                test_features, test_labels, k, args.temperature)
+                test_features, test_labels, k, args.temperature, num_classes=num_classes)
             print(f"{k}-NN classifier result: Top1: {top1}, Top5: {top5}")
     dist.barrier()
